@@ -1,4 +1,5 @@
 import os
+import shutil
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from collections import defaultdict
@@ -26,17 +27,29 @@ def get_exif_datetime(filepath):
     return None
 
 
-def scan_photos(folder_path, progress_callback=None):
-    photos_by_second = defaultdict(list)
+def get_folders(folder_path):
+    """Retorna lista de pastas (principal + subpastas) para varredura."""
+    folders = []
+    for root, dirs, _ in os.walk(folder_path):
+        folders.append(root)
+    return folders
+
+
+def get_photos_in_folder(folder_path):
+    """Retorna arquivos de foto em uma única pasta (sem recursão)."""
     files = []
+    try:
+        for fname in os.listdir(folder_path):
+            full = os.path.join(folder_path, fname)
+            if os.path.isfile(full) and os.path.splitext(fname)[1].lower() in PHOTO_EXTENSIONS:
+                files.append(full)
+    except OSError:
+        pass
+    return files
 
-    for root, _, filenames in os.walk(folder_path):
-        for fname in filenames:
-            if os.path.splitext(fname)[1].lower() in PHOTO_EXTENSIONS:
-                files.append(os.path.join(root, fname))
 
-    total = len(files)
-
+def scan_folder(files, photos_by_second, progress_callback=None, offset=0, total=0):
+    """Escaneia uma lista de arquivos e acumula em photos_by_second."""
     def process_file(filepath):
         dt_str = get_exif_datetime(filepath)
         if dt_str:
@@ -52,9 +65,7 @@ def scan_photos(folder_path, progress_callback=None):
                 key, path = result
                 photos_by_second[key].append(path)
             if progress_callback:
-                progress_callback(i, total)
-
-    return photos_by_second
+                progress_callback(offset + i, total)
 
 
 EXIF_DT_FMT = "%Y:%m:%d %H:%M:%S"
@@ -112,37 +123,75 @@ class App(tk.Tk):
         super().__init__()
         self.title("Detector de Disparos por Segundo")
         self.geometry("1000x700")
-        self.minsize(800, 500)
+        self.minsize(500, 400)
         self.photos_by_second = {}
         self._build_ui()
 
     def _build_ui(self):
-        top = ttk.Frame(self, padding=10)
-        top.pack(fill=tk.X)
+        # Linha 1: seleção de pasta
+        row1 = ttk.Frame(self, padding=(10, 10, 10, 2))
+        row1.pack(fill=tk.X)
 
-        ttk.Label(top, text="Pasta:").pack(side=tk.LEFT)
+        ttk.Label(row1, text="Pasta:").pack(side=tk.LEFT)
         self.folder_var = tk.StringVar()
-        ttk.Entry(top, textvariable=self.folder_var, width=60).pack(side=tk.LEFT, padx=(5, 5), fill=tk.X, expand=True)
-        ttk.Button(top, text="Selecionar…", command=self._choose_folder).pack(side=tk.LEFT)
+        ttk.Entry(row1, textvariable=self.folder_var, width=40).pack(side=tk.LEFT, padx=(5, 5), fill=tk.X, expand=True)
+        ttk.Button(row1, text="Selecionar…", command=self._choose_folder).pack(side=tk.LEFT)
 
-        ttk.Label(top, text="  Mín. disparos/s:").pack(side=tk.LEFT, padx=(10, 0))
+        # Linha 2: opções e botões de ação
+        row2 = ttk.Frame(self, padding=(10, 2, 10, 5))
+        row2.pack(fill=tk.X)
+
+        ttk.Label(row2, text="Mín. disparos/s:").pack(side=tk.LEFT)
         self.limit_var = tk.IntVar(value=12)
-        spin = ttk.Spinbox(top, from_=1, to=999, textvariable=self.limit_var, width=5)
+        spin = ttk.Spinbox(row2, from_=1, to=999, textvariable=self.limit_var, width=5)
         spin.pack(side=tk.LEFT, padx=(5, 10))
 
-        self.scan_btn = ttk.Button(top, text="Analisar", command=self._start_scan)
+        self.include_exact_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            row2,
+            text="Incluir exatos",
+            variable=self.include_exact_var,
+        ).pack(side=tk.LEFT, padx=(0, 10))
+
+        self.scan_btn = ttk.Button(row2, text="Analisar", command=self._start_scan)
         self.scan_btn.pack(side=tk.LEFT)
 
-        self.fix_btn = ttk.Button(top, text="Redistribuir Horários", command=self._start_redistribute)
+        self.fix_btn = ttk.Button(row2, text="Redistribuir Horários", command=self._start_redistribute)
         self.fix_btn.pack(side=tk.LEFT, padx=(5, 0))
         self.fix_btn.configure(state=tk.DISABLED)
 
-        prog_frame = ttk.Frame(self, padding=(10, 0, 10, 5))
+        # Separador e linha 3: distribuição em subpastas
+        sep = ttk.Separator(self, orient=tk.HORIZONTAL)
+        sep.pack(fill=tk.X, padx=10, pady=(2, 2))
+
+        row3 = ttk.Frame(self, padding=(10, 2, 10, 5))
+        row3.pack(fill=tk.X)
+
+        ttk.Label(row3, text="Distribuir em subpastas:").pack(side=tk.LEFT)
+        ttk.Label(row3, text="  Fotos por pasta:").pack(side=tk.LEFT, padx=(10, 0))
+        self.photos_per_folder_var = tk.IntVar(value=500)
+        spin_dist = ttk.Spinbox(row3, from_=1, to=99999, textvariable=self.photos_per_folder_var, width=6)
+        spin_dist.pack(side=tk.LEFT, padx=(5, 10))
+
+        self.keep_same_second_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            row3,
+            text="Não separar fotos do mesmo segundo",
+            variable=self.keep_same_second_var,
+        ).pack(side=tk.LEFT, padx=(5, 10))
+
+        self.dist_btn = ttk.Button(row3, text="Distribuir", command=self._start_distribute)
+        self.dist_btn.pack(side=tk.LEFT)
+
+        prog_frame = ttk.Frame(self, padding=(10, 0, 10, 2))
         prog_frame.pack(fill=tk.X)
         self.progress = ttk.Progressbar(prog_frame, mode="determinate")
-        self.progress.pack(fill=tk.X, side=tk.LEFT, expand=True)
+        self.progress.pack(fill=tk.X, expand=True)
+
+        status_frame = ttk.Frame(self, padding=(10, 0, 10, 5))
+        status_frame.pack(fill=tk.X)
         self.status_var = tk.StringVar(value="Selecione uma pasta e clique em Analisar.")
-        ttk.Label(prog_frame, textvariable=self.status_var).pack(side=tk.RIGHT, padx=(10, 0))
+        ttk.Label(status_frame, textvariable=self.status_var).pack(side=tk.LEFT)
 
         columns = ("second", "count", "files")
         self.tree = ttk.Treeview(self, columns=columns, show="headings", selectmode="browse")
@@ -156,13 +205,14 @@ class App(tk.Tk):
         vsb = ttk.Scrollbar(self, orient=tk.VERTICAL, command=self.tree.yview)
         self.tree.configure(yscrollcommand=vsb.set)
 
-        self.tree.pack(fill=tk.BOTH, expand=True, padx=10, side=tk.LEFT)
-        vsb.pack(fill=tk.Y, side=tk.LEFT, pady=(0, 10))
-
+        # Bottom precisa ser empacotado ANTES da tree para ficar abaixo
         bottom = ttk.Frame(self, padding=10)
         bottom.pack(fill=tk.X, side=tk.BOTTOM)
         self.summary_var = tk.StringVar()
         ttk.Label(bottom, textvariable=self.summary_var, font=("TkDefaultFont", 11, "bold")).pack(side=tk.LEFT)
+
+        self.tree.pack(fill=tk.BOTH, expand=True, padx=10, side=tk.LEFT)
+        vsb.pack(fill=tk.Y, side=tk.LEFT, pady=(0, 10))
 
         self.tree.bind("<Double-1>", self._on_double_click)
 
@@ -184,20 +234,63 @@ class App(tk.Tk):
         self.status_var.set("Escaneando…")
         self.update_idletasks()
 
-        self.after(50, lambda: self._run_scan(folder))
+        self.photos_by_second = defaultdict(list)
+        self._scan_folders = get_folders(folder)
+        self._scan_folder_index = 0
+        self._scan_processed = 0
+        # Conta total de fotos em todas as pastas
+        self._scan_total = 0
+        for f in self._scan_folders:
+            self._scan_total += len(get_photos_in_folder(f))
+        self.progress["maximum"] = self._scan_total
+        self.after(10, self._scan_next_folder)
 
-    def _run_scan(self, folder):
+    def _scan_next_folder(self):
+        if self._scan_folder_index >= len(self._scan_folders):
+            self._finish_scan()
+            return
+
+        current_folder = self._scan_folders[self._scan_folder_index]
+        files = get_photos_in_folder(current_folder)
+        self._scan_folder_index += 1
+
+        if not files:
+            self.after(1, self._scan_next_folder)
+            return
+
+        self.status_var.set(
+            f"{self._scan_processed}/{self._scan_total} fotos analisadas — "
+            f"Pasta {self._scan_folder_index}/{len(self._scan_folders)}"
+        )
+        self.update_idletasks()
+
         def on_progress(done, total):
-            self.progress["maximum"] = total
             self.progress["value"] = done
-            self.status_var.set(f"{done}/{total} fotos analisadas")
+            self.status_var.set(
+                f"{done}/{total} fotos analisadas — "
+                f"Pasta {self._scan_folder_index}/{len(self._scan_folders)}"
+            )
             self.update_idletasks()
 
-        photos_by_second = scan_photos(folder, progress_callback=on_progress)
-        self.photos_by_second = photos_by_second
+        scan_folder(
+            files,
+            self.photos_by_second,
+            progress_callback=on_progress,
+            offset=self._scan_processed,
+            total=self._scan_total,
+        )
+        self._scan_processed += len(files)
 
+        # Agenda a próxima pasta, liberando a UI
+        self.after(1, self._scan_next_folder)
+
+    def _finish_scan(self):
         limit = self.limit_var.get()
-        filtered = {k: v for k, v in photos_by_second.items() if len(v) >= limit}
+        include_exact = self.include_exact_var.get()
+        if include_exact:
+            filtered = {k: v for k, v in self.photos_by_second.items() if len(v) >= limit}
+        else:
+            filtered = {k: v for k, v in self.photos_by_second.items() if len(v) > limit}
 
         for key in sorted(filtered.keys()):
             files = filtered[key]
@@ -206,8 +299,9 @@ class App(tk.Tk):
 
         total_groups = len(filtered)
         total_photos = sum(len(v) for v in filtered.values())
+        op = ">=" if include_exact else ">"
         self.summary_var.set(
-            f"{total_groups} segundo(s) com >= {limit} disparos  |  {total_photos} fotos no total"
+            f"{total_groups} segundo(s) com {op} {limit} disparos  |  {total_photos} fotos no total"
         )
         self.status_var.set("Concluído.")
         self.scan_btn.configure(state=tk.NORMAL)
@@ -286,9 +380,120 @@ class App(tk.Tk):
         folder = self.folder_var.get().strip()
         if folder and os.path.isdir(folder):
             self.tree.delete(*self.tree.get_children())
-            self.after(50, lambda: self._run_scan(folder))
+            self.photos_by_second = defaultdict(list)
+            self._scan_folders = get_folders(folder)
+            self._scan_folder_index = 0
+            self._scan_processed = 0
+            self._scan_total = 0
+            for f in self._scan_folders:
+                self._scan_total += len(get_photos_in_folder(f))
+            self.progress["maximum"] = self._scan_total
+            self.after(10, self._scan_next_folder)
         else:
             self.scan_btn.configure(state=tk.NORMAL)
+
+    def _start_distribute(self):
+        folder = self.folder_var.get().strip()
+        if not folder or not os.path.isdir(folder):
+            messagebox.showwarning("Aviso", "Selecione uma pasta válida.")
+            return
+
+        per_folder = self.photos_per_folder_var.get()
+        keep_same_second = self.keep_same_second_var.get()
+
+        # Coleta todas as fotos da pasta principal (sem subpastas criadas)
+        all_files = []
+        for fname in os.listdir(folder):
+            full = os.path.join(folder, fname)
+            if os.path.isfile(full) and os.path.splitext(fname)[1].lower() in PHOTO_EXTENSIONS:
+                all_files.append(full)
+
+        if not all_files:
+            messagebox.showinfo("Info", "Nenhuma foto encontrada na pasta selecionada.")
+            return
+
+        # Ordena por data EXIF para agrupar corretamente
+        def get_sort_key(filepath):
+            dt = get_exif_datetime(filepath)
+            return dt if dt else ""
+
+        self.status_var.set("Lendo metadados para ordenação…")
+        self.update_idletasks()
+        all_files.sort(key=get_sort_key)
+
+        # Agrupa por segundo para respeitar o checkbox
+        if keep_same_second:
+            groups = []  # lista de listas
+            current_group_key = None
+            current_group = []
+            for f in all_files:
+                key = get_exif_datetime(f) or ""
+                key = key.strip()
+                if key == current_group_key:
+                    current_group.append(f)
+                else:
+                    if current_group:
+                        groups.append(current_group)
+                    current_group = [f]
+                    current_group_key = key
+            if current_group:
+                groups.append(current_group)
+        else:
+            groups = [[f] for f in all_files]
+
+        # Distribui em subpastas
+        subfolders = []
+        current_subfolder_files = []
+        subfolder_index = 1
+
+        for group in groups:
+            # Se adicionar este grupo ultrapassa o limite e já tem algo na pasta atual
+            if current_subfolder_files and len(current_subfolder_files) + len(group) > per_folder:
+                subfolders.append(current_subfolder_files)
+                current_subfolder_files = []
+                subfolder_index += 1
+            current_subfolder_files.extend(group)
+
+        if current_subfolder_files:
+            subfolders.append(current_subfolder_files)
+
+        if len(subfolders) <= 1:
+            messagebox.showinfo("Info", "Todas as fotos cabem em uma única pasta. Nada a fazer.")
+            return
+
+        msg = (
+            f"{len(all_files)} foto(s) serão distribuídas em {len(subfolders)} subpasta(s).\n"
+            f"As subpastas serão criadas dentro de:\n{folder}\n\n"
+            "Deseja continuar?"
+        )
+        if not messagebox.askyesno("Confirmar Distribuição", msg):
+            return
+
+        self.dist_btn.configure(state=tk.DISABLED)
+        self.progress["value"] = 0
+        self.progress["maximum"] = len(all_files)
+        self.status_var.set("Distribuindo…")
+        self.update_idletasks()
+
+        moved = 0
+        for idx, files in enumerate(subfolders, 1):
+            subfolder_name = f"Parte_{idx:03d}"
+            subfolder_path = os.path.join(folder, subfolder_name)
+            os.makedirs(subfolder_path, exist_ok=True)
+            for f in files:
+                dest = os.path.join(subfolder_path, os.path.basename(f))
+                shutil.move(f, dest)
+                moved += 1
+                self.progress["value"] = moved
+                self.status_var.set(f"{moved}/{len(all_files)} fotos movidas")
+                self.update_idletasks()
+
+        messagebox.showinfo(
+            "Concluído",
+            f"{moved} foto(s) distribuídas em {len(subfolders)} subpasta(s)."
+        )
+        self.status_var.set("Distribuição concluída.")
+        self.dist_btn.configure(state=tk.NORMAL)
 
     def _on_double_click(self, event):
         item = self.tree.selection()

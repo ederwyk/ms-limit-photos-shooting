@@ -33,7 +33,6 @@ env/
 *.manifest
 *.spec
 build/
-dist/
 
 # IDE
 .vscode/
@@ -49,3 +48,5 @@ Thumbs.db
 # Environment variables
 .env
 .env.local
+
+test/
